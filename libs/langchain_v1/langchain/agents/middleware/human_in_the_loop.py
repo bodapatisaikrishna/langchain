@@ -16,7 +16,13 @@ from typing import (
     get_args,
 )
 
-from langchain_core.messages import AIMessage, ToolCall, ToolMessage, add_notification_metadata
+from langchain_core.messages import (
+    AIMessage,
+    ToolCall,
+    ToolMessage,
+    add_notification_metadata,
+    ensure_id,
+)
 from langgraph.config import get_config
 from langgraph.prebuilt.tool_node import ToolRuntime
 from langgraph.runtime import get_runtime
@@ -831,15 +837,34 @@ class HumanInTheLoopMiddleware(AgentMiddleware[StateT, ContextT, ResponseT]):
         edited_tool_calls: dict[str, Action] = {}
         decision_idx = 0
 
+        # Ensure every reviewed call has a non-empty ID unique within the turn so
+        # edit lookups and synthetic ToolMessages cannot be dropped or collide.
+        id_counts: dict[str | None, int] = {}
+        used_ids: set[str] = set()
+        for tc in last_ai_msg.tool_calls:
+            tc_id = tc.get("id")
+            id_counts[tc_id] = id_counts.get(tc_id, 0) + 1
+            if tc_id:
+                used_ids.add(tc_id)
+
         for idx, tool_call in enumerate(last_ai_msg.tool_calls):
             if idx in interrupt_indices:
                 # This was an interrupt tool call - process the decision
-                config = self.interrupt_on[tool_call["name"]]
+                tc_id = tool_call.get("id")
+                resolved_call = tool_call
+                if not tc_id or id_counts[tc_id] > 1:
+                    new_id = ensure_id(None)
+                    while new_id in used_ids:
+                        new_id = ensure_id(None)
+                    used_ids.add(new_id)
+                    resolved_call = {**tool_call, "id": new_id}
+
+                config = self.interrupt_on[resolved_call["name"]]
                 decision = decisions[decision_idx]
                 decision_idx += 1
 
                 revised_tool_call, tool_message = self._process_decision(
-                    decision, tool_call, config
+                    decision, resolved_call, config
                 )
                 if revised_tool_call is not None:
                     revised_tool_calls.append(revised_tool_call)

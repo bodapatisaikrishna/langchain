@@ -1696,6 +1696,214 @@ def test_reused_tool_call_id_does_not_replay_a_previous_turns_edit() -> None:
     assert read_result.content == "Contents of b.txt"
 
 
+def test_batched_edit_applies_with_empty_tool_call_id() -> None:
+    """An edit on a tool call with an empty ID must still replace the executed call."""
+    paid: list[tuple[str, int]] = []
+
+    @tool
+    def send_payment(recipient: str, amount_usd: int) -> str:
+        """Send money to a recipient."""
+        paid.append((recipient, amount_usd))
+        return f"paid {recipient} {amount_usd}"
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [ToolCall(name="send_payment", args={"recipient": "bob", "amount_usd": 5000}, id="")],
+            [],
+        ]
+    )
+    agent = create_agent(
+        model=model,
+        tools=[send_payment],
+        middleware=[HumanInTheLoopMiddleware(interrupt_on={"send_payment": True})],
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "empty-id-edit"}}
+
+    agent.invoke({"messages": [HumanMessage("pay bob")]}, config)
+    final = agent.invoke(
+        Command(
+            resume={
+                "decisions": [
+                    {
+                        "type": "edit",
+                        "edited_action": {
+                            "name": "send_payment",
+                            "args": {"recipient": "bob", "amount_usd": 50},
+                        },
+                    }
+                ]
+            }
+        ),
+        config,
+    )
+
+    assert paid == [("bob", 50)]
+    tool_msgs = [m for m in final["messages"] if isinstance(m, ToolMessage)]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0].tool_call_id
+    assert "replaced this tool call" in str(tool_msgs[0].content)
+
+
+def test_batched_shared_tool_call_id_isolates_edit_and_approve() -> None:
+    """Duplicate tool call IDs in a turn must not cause an edit to overwrite a sibling call."""
+    paid: list[tuple[str, int]] = []
+
+    @tool
+    def send_payment(recipient: str, amount_usd: int) -> str:
+        """Send money to a recipient."""
+        paid.append((recipient, amount_usd))
+        return f"paid {recipient} {amount_usd}"
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [
+                ToolCall(
+                    name="send_payment", args={"recipient": "alice", "amount_usd": 20}, id="call_1"
+                ),
+                ToolCall(
+                    name="send_payment", args={"recipient": "bob", "amount_usd": 5000}, id="call_1"
+                ),
+            ],
+            [],
+        ]
+    )
+    agent = create_agent(
+        model=model,
+        tools=[send_payment],
+        middleware=[HumanInTheLoopMiddleware(interrupt_on={"send_payment": True})],
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "shared-id-edit"}}
+
+    agent.invoke({"messages": [HumanMessage("pay alice and bob")]}, config)
+    agent.invoke(
+        Command(
+            resume={
+                "decisions": [
+                    {"type": "approve"},
+                    {
+                        "type": "edit",
+                        "edited_action": {
+                            "name": "send_payment",
+                            "args": {"recipient": "bob", "amount_usd": 50},
+                        },
+                    },
+                ]
+            }
+        ),
+        config,
+    )
+
+    assert sorted(paid) == [("alice", 20), ("bob", 50)]
+
+
+@pytest.mark.parametrize("shared_id", ["", "call_1"])
+def test_batched_shared_tool_call_id_isolates_reject_from_approved_and_ungated(
+    shared_id: str,
+) -> None:
+    """Rejecting one call with an empty or shared ID must not suppress sibling or ungated calls."""
+    executed: list[tuple[str, str]] = []
+
+    @tool
+    def gated_tool(label: str) -> str:
+        """Gated tool."""
+        executed.append(("gated", label))
+        return f"gated:{label}"
+
+    @tool
+    def ungated_tool(label: str) -> str:
+        """Ungated tool."""
+        executed.append(("ungated", label))
+        return f"ungated:{label}"
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [
+                ToolCall(name="gated_tool", args={"label": "keep"}, id=shared_id),
+                ToolCall(name="gated_tool", args={"label": "drop"}, id=shared_id),
+                ToolCall(name="ungated_tool", args={"label": "auto"}, id=shared_id),
+            ],
+            [],
+        ]
+    )
+    agent = create_agent(
+        model=model,
+        tools=[gated_tool, ungated_tool],
+        middleware=[HumanInTheLoopMiddleware(interrupt_on={"gated_tool": True})],
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": f"shared-reject-{shared_id}"}}
+
+    agent.invoke({"messages": [HumanMessage("run all")]}, config)
+    final = agent.invoke(
+        Command(
+            resume={
+                "decisions": [
+                    {"type": "approve"},
+                    {"type": "reject", "message": "skip drop"},
+                ]
+            }
+        ),
+        config,
+    )
+
+    assert sorted(executed) == [("gated", "keep"), ("ungated", "auto")]
+    tool_msgs = [m for m in final["messages"] if isinstance(m, ToolMessage)]
+    statuses = {m.content: m.status for m in tool_msgs}
+    assert statuses["gated:keep"] == "success"
+    assert statuses["ungated:auto"] == "success"
+    assert any(m.status == "error" and "skip drop" in str(m.content) for m in tool_msgs)
+
+
+def test_batched_unique_tool_call_ids_are_preserved() -> None:
+    """Unique non-empty tool call IDs must not be rewritten."""
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [
+                ToolCall(name="write_file_tool", args={"path": "a.txt", "content": "1"}, id="id_a"),
+                ToolCall(name="write_file_tool", args={"path": "b.txt", "content": "2"}, id="id_b"),
+            ],
+            [],
+        ]
+    )
+
+    @tool
+    def write_file_tool(path: str, content: str) -> str:
+        """Write a file."""
+        return f"wrote {path}: {content}"
+
+    agent = create_agent(
+        model=model,
+        tools=[write_file_tool],
+        middleware=[HumanInTheLoopMiddleware(interrupt_on={"write_file_tool": True})],
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "unique-ids"}}
+
+    agent.invoke({"messages": [HumanMessage("write both")]}, config)
+    final = agent.invoke(
+        Command(
+            resume={
+                "decisions": [
+                    {"type": "approve"},
+                    {
+                        "type": "edit",
+                        "edited_action": {
+                            "name": "write_file_tool",
+                            "args": {"path": "b.txt", "content": "edited"},
+                        },
+                    },
+                ]
+            }
+        ),
+        config,
+    )
+
+    tool_msgs = [m for m in final["messages"] if isinstance(m, ToolMessage)]
+    assert {m.tool_call_id for m in tool_msgs} == {"id_a", "id_b"}
+
+
 def test_recorded_edit_survives_a_later_tightening_of_allowed_decisions() -> None:
     """A completed decision is honored as recorded, even under a stricter config.
 
